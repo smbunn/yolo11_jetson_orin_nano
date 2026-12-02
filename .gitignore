@@ -11,3 +11,8 @@ __pycache__/
 
 # Ultralytics
 runs/
+
+# Device-local build artifacts
+weights/
+*.log
+*.bak

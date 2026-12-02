@@ -3,8 +3,8 @@
 A PyQt5 desktop application for benchmarking and comparing YOLO detection, segmentation, and pose estimation models on the NVIDIA Jetson Orin Nano. Supports **YOLO11** and **YOLO26** model families, with both PyTorch (`.pt`) and TensorRT (`.engine`) inference across all model sizes (n/s/m/l/x) and precisions (FP32/FP16/INT8).
 
 ![Platform](https://img.shields.io/badge/platform-Jetson%20Orin%20Nano-green)
-![Python](https://img.shields.io/badge/python-3.10-blue)
-![JetPack](https://img.shields.io/badge/JetPack-5.x%20%7C%206.x-brightgreen)
+![Python](https://img.shields.io/badge/python-3.10%20%7C%203.12-blue)
+![JetPack](https://img.shields.io/badge/JetPack-6.x%20%7C%207.x-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
 ---
@@ -56,19 +56,41 @@ The app auto-discovers all files in `weights/` at startup and groups them by fam
 - USB camera or CSI camera on `/dev/video0`
 
 ### Software
-- JetPack 5.x or 6.x
-- Python 3.10
+- JetPack 6.x or 7.x (verified on JetPack 7.2 / L4T R39.2, Ubuntu 24.04, Python 3.12, CUDA 13.2, TensorRT 11.4)
+- Python 3.10 (JetPack 5/6) or 3.12 (JetPack 7)
 - Display / X11 session (required for the GUI)
 
 ### Python packages
+
+PyQt5 must come from apt (it has **no aarch64 wheel on PyPI**). OpenCV must come from JetPack
+(`python3-opencv`) so GStreamer/CSI capture keeps working - do **not** install
+`opencv-python`/`opencv-python-headless` there.
+
+**JetPack 7.x / Ubuntu 24.04 / Python 3.12 / CUDA 13.x (verified on Orin Nano Super, JP 7.2):**
+
+```bash
+sudo apt install -y python3-pyqt5 python3-opencv        # Qt from JetPack, never pip
+python3 -m venv --system-site-packages ~/yolo-env        # keeps JetPack OpenCV/GStreamer visible
+source ~/yolo-env/bin/activate
+pip install -U pip wheel
+# PyTorch: SBSA aarch64 wheels matching the local CUDA version (13.2 on JP 7.2)
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu132
+# Ultralytics WITHOUT dependency resolution, so pip cannot replace JetPack OpenCV or numpy
+pip install --no-deps ultralytics
+pip install matplotlib pandas seaborn pyyaml requests tqdm psutil py-cpuinfo ultralytics-thop polars
+```
+
+> **Note:** `numpy<2` is required because JetPack's TensorRT and OpenCV builds are compiled against NumPy 1.x (NumPy 2.x gives `numpy.core.multiarray failed to import`). Ultralytics' `ultralytics-platform` dependency pulls NumPy 2 - do not install it, and re-pin with `pip install "numpy<2"` after any upgrade.
+
+> **Note:** On the Orin Nano's compute capability 8.7, PyTorch may warn `Found GPU0 Orin ... except {8.7}` - this is a cosmetic warning from the upstream aarch64 SBSA wheels and can be ignored (kernels JIT from sm_80).
+
+**JetPack 5.x / 6.x (legacy):**
 
 ```bash
 pip install ultralytics opencv-python-headless PyQt5 "numpy<2.0" --break-system-packages
 ```
 
-> **Note:** `numpy<2.0` is required because the TensorRT and ONNX Runtime builds shipped with JetPack were compiled against NumPy 1.x. NumPy 2.x introduced an ABI break that causes a `numpy is not available` error at runtime.
-
-> **Note:** Use `opencv-python-headless` rather than `opencv-python`. The full OpenCV package bundles its own Qt libraries which conflict with PyQt5 on Jetson.
+> **Note:** On JP 5.x/6.x use `opencv-python-headless` rather than `opencv-python`, because the full OpenCV wheel bundles its own Qt libraries which conflict with PyQt5. On JP 7.x the JetPack OpenCV is GTK-based (no Qt conflict) and already includes GStreamer, so prefer it as shown above.
 
 ---
 
@@ -99,7 +121,7 @@ python3 export_all_engines.py
 ```
 
 This script:
-- Sets the Jetson to max performance mode (`nvpmodel -m 0`, `jetson_clocks`)
+- Sets the Jetson to max performance mode (`nvpmodel -m 2` = MAXN_SUPER on JetPack 7.2, then `jetson_clocks`)
 - Exports FP32, FP16, and INT8 engines for each model
 - Skips any engine that already exists
 - Skips INT8 for segmentation models (not supported on TRT 10.3)
@@ -150,9 +172,12 @@ YOLO('weights/yolo11n.pt').export(format='engine', int8=True, device=0)
 
 | Precision | Export time | Relative inference speed |
 |-----------|------------|--------------------------|
-| FP32      | ~3 min     | baseline                 |
-| FP16      | ~3 min     | ~2× faster               |
-| INT8      | ~8 min     | ~3× faster               |
+| FP32      | ~9-12 min  | baseline                 |
+| FP16      | ~7-10 min  | ~2× faster               |
+| INT8      | ~12+ min   | ~3× faster               |
+
+> Measured on an Orin Nano Super (8 GB, 25 W) with **TensorRT 11.4 / JetPack 7.2**. TensorRT 11's compiler
+> backend builds far slower than 10.x; the ~3 minute figures quoted elsewhere are TensorRT 10.x.
 
 ---
 
@@ -203,8 +228,8 @@ Select tasks to benchmark, set frames per model, and click **Start Benchmark**. 
 yolo11_jetson_orin_nano/
 ├── yolo11_comparison_app.py    # Main application
 ├── download_weights.sh          # Downloads YOLO11 weights from Ultralytics releases
-├── export_all_engines.py        # Exports all .pt files to TensorRT .engine files
-├── Get-WeightLinks-Simple.ps1   # Windows PowerShell script to regenerate OneDrive URLs
+├── export_trt_engines.py        # Resumable rebuild of every engine on THIS device (recommended)
+├── export_all_engines.py        # Legacy exporter (fixed YOLO11 model list)
 ├── .gitignore                   # Excludes *.pt, *.engine, *.onnx, *.cache from git
 ├── README.md
 └── weights/                     # Model files — downloaded/exported locally, not in git
@@ -232,7 +257,30 @@ pip install "numpy<2.0" --break-system-packages
 ```
 
 ### TensorRT engine fails to load
-Engines are device-specific. If you copied an engine from another machine, re-export it on this Jetson.
+
+Symptom: `'NoneType' object has no attribute 'create_execution_context'` in the GUI, or TensorRT logs
+`incompatible serialization version`.
+
+Engine files are **not portable** - not between devices, and not between TensorRT versions. A JetPack
+upgrade invalidates every engine. Rebuild them on the device that will run them:
+
+```bash
+~/yolo-env/bin/python export_trt_engines.py          # FP16, resumable
+~/yolo-env/bin/python export_trt_engines.py --fp32   # also build FP32
+```
+
+The script builds one model per child process (releasing TensorRT/PyTorch memory between models), uses a
+2 GB workspace, retries each model once and skips engines that already exist - so it can be interrupted,
+rebooted, or re-run safely. Budget ~7-10 minutes per engine on an Orin Nano.
+
+### Live Compare: `CUDA error: operation not permitted when stream is capturing`
+
+Ultralytics' TensorRT backend captures a CUDA graph per engine while loading it. If several models are
+loaded from parallel threads at once, one thread's capture collides with another thread's
+`cuStreamSynchronize` (`CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED`) and the CUDA context is poisoned - the
+second panel then reports *operation failed due to a previous error during capture*. The app serialises all
+GPU work (load, graph capture, predict) behind a global lock; if you see this, update
+`yolo11_comparison_app.py`.
 
 ### No camera found
 Check `/dev/video0` exists:

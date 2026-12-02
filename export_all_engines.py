@@ -2,7 +2,7 @@ from ultralytics import YOLO
 import os
 
 # Set max performance before starting
-os.system("sudo nvpmodel -m 0")
+os.system("sudo nvpmodel -m 2")  # JetPack 7.2: 0=15W, 1=25W, 2=MAXN_SUPER
 os.system("sudo jetson_clocks")
 
 models = [
