@@ -252,6 +252,13 @@ class CameraThread(QThread):
 _camera_registry: dict = {}
 _camera_registry_lock = threading.Lock()
 
+# CUDA/TensorRT must be driven from ONE thread at a time. Ultralytics' TensorRT
+# backend captures a CUDA graph per engine during load; a cuStreamSynchronize
+# issued by another thread during that capture fails with
+# CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED ("operation not permitted when stream
+# is capturing") and poisons the CUDA context. Serialise all GPU work here.
+_gpu_lock = threading.Lock()
+
 def get_shared_camera(source) -> CameraThread:
     key = str(source)
     with _camera_registry_lock:
@@ -319,9 +326,15 @@ class InferenceThread(QThread):
 
     def run(self):
         try:
-            model = load_yolo(self.model_info)
-            self.model_info.model  = model
-            self.model_info.loaded = True
+            with _gpu_lock:
+                model = self.model_info.model or load_yolo(self.model_info)
+                self.model_info.model = model
+                if not self.model_info.loaded:
+                    # First inference captures the TensorRT CUDA graph - do it under
+                    # the lock so no other thread can be mid-capture at the same time.
+                    model.predict(np.zeros((640, 640, 3), np.uint8),
+                                  conf=self.confidence, device=self.device, verbose=False)
+                self.model_info.loaded = True
         except Exception as e:
             self.error_signal.emit(f"Failed to load {self.model_info.label}: {e}")
             return
@@ -360,24 +373,24 @@ class InferenceThread(QThread):
 
             t0 = time.perf_counter()
             try:
-                results = model.predict(
-                    frame,
-                    conf=self.confidence,
-                    device=self.device,
-                    verbose=False
-                )
+                with _gpu_lock:  # one thread on the GPU at a time (TensorRT/PyTorch)
+                    results = model.predict(
+                        frame,
+                        conf=self.confidence,
+                        device=self.device,
+                        verbose=False
+                    )
+                    t1 = time.perf_counter()
+                    annotated = results[0].plot()
+                    n_objects = len(results[0].boxes) if results[0].boxes is not None else 0
             except Exception as e:
                 self.error_signal.emit(str(e))
                 break
-            t1 = time.perf_counter()
 
             elapsed_ms = (t1 - t0) * 1000
             frame_times.append(elapsed_ms)
             if len(frame_times) > 30:
                 frame_times.pop(0)
-
-            annotated = results[0].plot()
-            n_objects = len(results[0].boxes) if results[0].boxes is not None else 0
 
             stats = {
                 "fps":      1000 / elapsed_ms if elapsed_ms > 0 else 0,
@@ -465,7 +478,8 @@ class BenchmarkThread(QThread):
                 f"Loading {mi.label}…"
             )
             try:
-                model = load_yolo(mi)
+                with _gpu_lock:
+                    model = load_yolo(mi)
             except Exception as e:
                 self.progress.emit(int(idx / total * 100),
                                    f"Error loading {mi.label}: {e}")
@@ -476,8 +490,9 @@ class BenchmarkThread(QThread):
 
             # Warm-up pass (not timed)
             try:
-                model.predict(frame_pool[0], conf=self.confidence,
-                              device=self.device, verbose=False)
+                with _gpu_lock:
+                    model.predict(frame_pool[0], conf=self.confidence,
+                                  device=self.device, verbose=False)
             except Exception:
                 pass
 
@@ -488,8 +503,9 @@ class BenchmarkThread(QThread):
 
                 t0 = time.perf_counter()
                 try:
-                    res = model.predict(frame, conf=self.confidence,
-                                        device=self.device, verbose=False)
+                    with _gpu_lock:
+                        res = model.predict(frame, conf=self.confidence,
+                                            device=self.device, verbose=False)
                 except Exception as e:
                     self.progress.emit(int(idx / total * 100),
                                        f"Inference error on {mi.label}: {e}")
